@@ -48,6 +48,8 @@ def db():
 
 
 def init_db():
+        log.info("DB_PATH = %s", os.path.abspath(DB_PATH))
+    log.info("Рабочая папка = %s", os.getcwd())
     with db() as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS players (
