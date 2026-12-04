@@ -57,6 +57,7 @@ def init_db():
                 created_at TEXT NOT NULL
             )
         """)
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS rolls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,6 +85,7 @@ def register(user):
                 datetime.now(timezone.utc).isoformat(),
             )
         )
+
         con.execute(
             "UPDATE players SET username=? WHERE user_id=?",
             (user.username or user.full_name, user.id)
@@ -96,12 +98,12 @@ def balance_of(user_id):
             "SELECT balance FROM players WHERE user_id=?",
             (user_id,)
         ).fetchone()
+
         return row["balance"] if row else None
 
 
 def save_roll(user_id, value):
     with db() as con:
-        con.execute("BEGIN IMMEDIATE")
         row = con.execute(
             "SELECT balance FROM players WHERE user_id=?",
             (user_id,)
@@ -133,7 +135,6 @@ def save_roll(user_id, value):
             )
         )
 
-        con.commit()
         return new_balance
 
 
@@ -145,9 +146,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register(update.effective_user)
 
     await update.message.reply_text(
-        f"Привет, {update.effective_user.first_name}! "
+        f"Привет, {update.effective_user.first_name}!\n"
         f"Тебе начислено {START_BALANCE} виртуальных ⭐.\n"
-        "Бросай кубик и получай очки за каждый результат.",
+        "Бросай кубик и получай очки!",
         reply_markup=MENU
     )
 
@@ -309,7 +310,7 @@ async def addstars(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Укажи username игрока.")
         return
 
-    if amount <= 0 or amount > 1_000_000:
+    if amount <= 0 or amount > 1000000:
         await update.message.reply_text(
             "Сумма должна быть от 1 до 1 000 000."
         )
@@ -378,6 +379,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/roll — бросить кубик\n"
         "/history — история\n"
         "/top — рейтинг\n"
+        "/rules — правила\n"
         "/admin — админ-панель",
         reply_markup=MENU
     )
