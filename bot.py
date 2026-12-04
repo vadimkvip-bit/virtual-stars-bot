@@ -5,288 +5,210 @@ from datetime import datetime, timezone
 
 from telegram import ReplyKeyboardMarkup, Update
 from telegram.constants import DiceEmoji
-from telegram.ext import (
-    Application, CommandHandler, MessageHandler, ContextTypes, filters
-)
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "stars_bot.sqlite3")
 START_BALANCE = 100
-MIN_BET = 5
-MAX_BET = 500
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))  # Ваш Telegram user ID
 
-logging.basicConfig(
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    level=logging.INFO,
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
 
 MENU = ReplyKeyboardMarkup(
-    [["🎲 Играть", "⭐ Баланс"], ["📜 История", "❔ Правила"]],
+    [["🎲 Бросить кубик", "⭐ Баланс"], ["📜 История", "🏆 Рейтинг"], ["❔ Правила"]],
     resize_keyboard=True,
 )
 
-def connect():
+def db():
     con = sqlite3.connect(DB_PATH, timeout=15)
     con.row_factory = sqlite3.Row
     return con
 
 def init_db():
-    with connect() as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS players (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                balance INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS games (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                bet INTEGER NOT NULL,
-                dice INTEGER NOT NULL,
-                delta INTEGER NOT NULL,
-                balance_after INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
+    with db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS players (
+            user_id INTEGER PRIMARY KEY, username TEXT, balance INTEGER NOT NULL,
+            created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS rolls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            dice INTEGER NOT NULL, earned INTEGER NOT NULL, balance_after INTEGER NOT NULL,
+            created_at TEXT NOT NULL)""")
 
-def register_player(user):
-    with connect() as con:
+def register(user):
+    with db() as con:
         con.execute(
-            """INSERT OR IGNORE INTO players(user_id, username, balance, created_at)
-               VALUES (?, ?, ?, ?)""",
-            (user.id, user.username or user.full_name, START_BALANCE,
-             datetime.now(timezone.utc).isoformat()),
+            "INSERT OR IGNORE INTO players(user_id, username, balance, created_at) VALUES (?, ?, ?, ?)",
+            (user.id, user.username or user.full_name, START_BALANCE, datetime.now(timezone.utc).isoformat())
         )
-        con.execute(
-            "UPDATE players SET username=? WHERE user_id=?",
-            (user.username or user.full_name, user.id),
-        )
+        con.execute("UPDATE players SET username=? WHERE user_id=?", (user.username or user.full_name, user.id))
 
-def get_balance(user_id):
-    with connect() as con:
-        row = con.execute(
-            "SELECT balance FROM players WHERE user_id=?", (user_id,)
-        ).fetchone()
+def balance_of(user_id):
+    with db() as con:
+        row = con.execute("SELECT balance FROM players WHERE user_id=?", (user_id,)).fetchone()
         return row["balance"] if row else None
 
-def record_game(user_id, bet, dice):
-    # delta is the net change: a win returns the stake plus an equal profit (net +bet).
-    delta = bet if dice in (2, 4, 6) else -bet
-    with connect() as con:
+def save_roll(user_id, value):
+    with db() as con:
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute(
-            "SELECT balance FROM players WHERE user_id=?", (user_id,)
-        ).fetchone()
+        row = con.execute("SELECT balance FROM players WHERE user_id=?", (user_id,)).fetchone()
         if row is None:
-            con.rollback()
-            raise ValueError("Игрок не зарегистрирован.")
-        balance = row["balance"]
-        if bet < MIN_BET or bet > MAX_BET or bet > balance:
-            con.rollback()
-            raise ValueError("Недопустимая ставка или недостаточно звёзд.")
-        new_balance = balance + delta
+            raise ValueError("Игрок не зарегистрирован")
+        earned = value  # каждый бросок приносит столько очков, сколько выпало на кубике
+        new_balance = row["balance"] + earned
+        con.execute("UPDATE players SET balance=? WHERE user_id=?", (new_balance, user_id))
         con.execute(
-            "UPDATE players SET balance=? WHERE user_id=?",
-            (new_balance, user_id),
-        )
-        con.execute(
-            """INSERT INTO games(user_id, bet, dice, delta, balance_after, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (user_id, bet, dice, delta, new_balance,
-             datetime.now(timezone.utc).isoformat()),
+            "INSERT INTO rolls(user_id, dice, earned, balance_after, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, value, earned, new_balance, datetime.now(timezone.utc).isoformat())
         )
         con.commit()
-        return new_balance, delta
+        return new_balance
+
+def is_admin(user_id):
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    register_player(user)
+    register(update.effective_user)
     await update.message.reply_text(
-        f"Привет, {user.first_name}! ⭐\n"
-        f"Тебе начислено {START_BALANCE} виртуальных звёзд.\n\n"
-        "Нажми «🎲 Играть» и введи ставку от 5 до 500 ⭐.\n"
-        "Это игровая валюта без денежной стоимости.",
-        reply_markup=MENU,
+        f"Привет, {update.effective_user.first_name}! Тебе начислено {START_BALANCE} виртуальных ⭐.\n"
+        "Бросай кубик и получай очки за каждый результат. Это просто игровая система очков.",
+        reply_markup=MENU
     )
 
-async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    register_player(update.effective_user)
-    amount = get_balance(update.effective_user.id)
-    await update.message.reply_text(f"Твой баланс: ⭐ {amount}", reply_markup=MENU)
+async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register(update.effective_user)
+    await update.message.reply_text(f"Твой баланс: ⭐ {balance_of(update.effective_user.id)}", reply_markup=MENU)
 
-async def rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def roll(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register(update.effective_user)
+    await update.message.reply_text("🎲 Бросаю кубик!")
+    msg = await update.message.reply_dice(emoji=DiceEmoji.DICE)
+    value = msg.dice.value
+    new_balance = save_roll(update.effective_user.id, value)
     await update.message.reply_text(
-        "🎲 Правила:\n"
-        "• Выпало 1, 3 или 5 — ставка списывается.\n"
-        "• Выпало 2, 4 или 6 — начисляется выплата x2 от ставки "
-        "(чистый выигрыш равен размеру ставки).\n"
-        f"• Ставка: от {MIN_BET} до {MAX_BET} ⭐, но не больше текущего баланса.\n"
-        "• Используются только виртуальные звёзды — их нельзя купить, вывести или обменять.",
-        reply_markup=MENU,
-    )
-
-async def play_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["waiting_for_bet"] = True
-    await update.message.reply_text(
-        f"Введи ставку числом от {MIN_BET} до {MAX_BET} ⭐.\n"
-        "Ставка также не может превышать твой баланс."
+        f"Выпало {value}! Начислено +{value} ⭐.\nТвой баланс: ⭐ {new_balance}",
+        reply_markup=MENU
     )
 
 async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    register_player(update.effective_user)
-    with connect() as con:
+    register(update.effective_user)
+    with db() as con:
         rows = con.execute(
-            """SELECT bet, dice, delta, balance_after FROM games
-               WHERE user_id=? ORDER BY id DESC LIMIT 10""",
-            (user_id,),
+            "SELECT dice, earned, balance_after FROM rolls WHERE user_id=? ORDER BY id DESC LIMIT 10",
+            (update.effective_user.id,)
         ).fetchall()
     if not rows:
-        await update.message.reply_text("Пока игр нет.", reply_markup=MENU)
+        await update.message.reply_text("Пока бросков нет.", reply_markup=MENU)
         return
-    lines = ["📜 Последние игры:"]
-    for row in rows:
-        outcome = "победа" if row["delta"] > 0 else "проигрыш"
-        change = f"+{row['delta']}" if row["delta"] > 0 else str(row["delta"])
-        lines.append(
-            f"🎲 {row['dice']} | ставка {row['bet']} ⭐ | {outcome} ({change}) | "
-            f"баланс {row['balance_after']} ⭐"
-        )
+    lines = ["📜 Последние броски:"]
+    for r in rows:
+        lines.append(f"🎲 {r['dice']} → +{r['earned']} ⭐ | баланс: {r['balance_after']} ⭐")
     await update.message.reply_text("\n".join(lines), reply_markup=MENU)
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (update.message.text or "").strip()
-    if text == "⭐ Баланс":
-        return await balance(update, context)
-    if text == "🎲 Играть":
-        return await play_prompt(update, context)
-    if text == "📜 История":
-        return await history(update, context)
-    if text == "❔ Правила":
-        return await rules(update, context)
-
-    if not context.user_data.get("waiting_for_bet"):
-        await update.message.reply_text("Выбери действие в меню или отправь /help.", reply_markup=MENU)
+async def leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    with db() as con:
+        rows = con.execute(
+            "SELECT username, balance FROM players ORDER BY balance DESC, user_id ASC LIMIT 10"
+        ).fetchall()
+    if not rows:
+        await update.message.reply_text("Пока игроков нет.", reply_markup=MENU)
         return
+    lines = ["🏆 Топ-10 игроков:"]
+    for i, r in enumerate(rows, 1):
+        lines.append(f"{i}. {r['username']} — ⭐ {r['balance']}")
+    await update.message.reply_text("\n".join(lines), reply_markup=MENU)
 
-    try:
-        bet = int(text)
-    except ValueError:
-        await update.message.reply_text("Введи ставку целым числом, например 10.")
-        return
+async def rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "❔ Правила игры:\n"
+        "• Каждый новый игрок получает 100 виртуальных ⭐ один раз.\n"
+        "• Нажми «🎲 Бросить кубик».\n"
+        "• За результат 1–6 начисляется столько же очков: от +1 до +6 ⭐.\n"
+        "• Ставок, проигрышей и денежных выплат нет.\n"
+        "• Очки нельзя купить, вывести или обменять на деньги.",
+        reply_markup=MENU
+    )
 
-    register_player(update.effective_user)
-    current = get_balance(update.effective_user.id)
-    if bet < MIN_BET or bet > MAX_BET:
-        await update.message.reply_text(f"Ставка должна быть от {MIN_BET} до {MAX_BET} ⭐.")
-        return
-    if bet > current:
-        await update.message.reply_text(f"Недостаточно звёзд. Твой баланс: {current} ⭐.")
-        return
-
-    context.user_data["waiting_for_bet"] = False
-    await update.message.reply_text(f"Твоя ставка: {bet} ⭐. Бросаю кубик…")
-    dice_message = await update.message.reply_dice(emoji=DiceEmoji.DICE)
-    dice_value = dice_message.dice.value
-    new_balance, delta = record_game(update.effective_user.id, bet, dice_value)
-
-    if dice_value in (2, 4, 6):
-        await update.message.reply_text(
-            f"🎉 Выпало {dice_value}! Победа!\n"
-            f"Ты получил выплату {bet * 2} ⭐ (ставка + чистый выигрыш {bet} ⭐).\n"
-            f"Новый баланс: ⭐ {new_balance}",
-            reply_markup=MENU,
-        )
-    else:
-        await update.message.reply_text(
-            f"😕 Выпало {dice_value}. Ставка {bet} ⭐ проиграна.\n"
-            f"Новый баланс: ⭐ {new_balance}",
-            reply_markup=MENU,
-        )
-
-async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if ADMIN_ID == 0 or user.id != ADMIN_ID:
+async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Доступ запрещён.")
         return
     await update.message.reply_text(
         "👑 Админ-панель\n"
-        "Команды:\n"
-        "/stats — количество игроков и игр\n"
-        "/addstars USER_ID AMOUNT — начислить виртуальные звёзды игроку\n"
-        "Узнать свой Telegram ID можно через @userinfobot."
+        "/stats — статистика\n"
+        "/addstars USER_ID AMOUNT — начислить очки игроку"
     )
 
-async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Доступ запрещён.")
         return
-    with connect() as con:
-        players = con.execute("SELECT COUNT(*) AS n FROM players").fetchone()["n"]
-        games = con.execute("SELECT COUNT(*) AS n FROM games").fetchone()["n"]
-    await update.message.reply_text(f"📊 Игроков: {players}\n🎲 Игр: {games}")
+    with db() as con:
+        players = con.execute("SELECT COUNT(*) n FROM players").fetchone()["n"]
+        rolls = con.execute("SELECT COUNT(*) n FROM rolls").fetchone()["n"]
+    await update.message.reply_text(f"📊 Игроков: {players}\n🎲 Бросков: {rolls}")
 
-async def admin_addstars(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+async def addstars(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Доступ запрещён.")
         return
     if len(context.args) != 2:
         await update.message.reply_text("Формат: /addstars USER_ID AMOUNT")
         return
     try:
-        target_id = int(context.args[0])
-        amount = int(context.args[1])
+        target_id, amount = int(context.args[0]), int(context.args[1])
     except ValueError:
-        await update.message.reply_text("USER_ID и AMOUNT должны быть числами.")
+        await update.message.reply_text("ID и сумма должны быть числами.")
         return
-    if amount <= 0 or amount > 1000000:
+    if amount <= 0 or amount > 1_000_000:
         await update.message.reply_text("Сумма должна быть от 1 до 1 000 000.")
         return
-    with connect() as con:
-        cur = con.execute(
-            "UPDATE players SET balance = balance + ? WHERE user_id = ?",
-            (amount, target_id),
-        )
+    with db() as con:
+        cur = con.execute("UPDATE players SET balance=balance+? WHERE user_id=?", (amount, target_id))
         if cur.rowcount == 0:
-            await update.message.reply_text("Игрок не найден. Он должен сначала нажать /start.")
+            await update.message.reply_text("Игрок не найден. Сначала он должен нажать /start.")
             return
-        new_balance = con.execute(
-            "SELECT balance FROM players WHERE user_id=?", (target_id,)
-        ).fetchone()["balance"]
-    await update.message.reply_text(
-        f"✅ Начислено {amount} ⭐ игроку {target_id}. Новый баланс: {new_balance} ⭐"
-    )
+        new_balance = con.execute("SELECT balance FROM players WHERE user_id=?", (target_id,)).fetchone()["balance"]
+    await update.message.reply_text(f"✅ Начислено {amount} ⭐. Баланс игрока: {new_balance} ⭐")
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+    routes = {
+        "🎲 Бросить кубик": roll,
+        "⭐ Баланс": balance_cmd,
+        "📜 История": history,
+        "🏆 Рейтинг": leaderboard,
+        "❔ Правила": rules,
+    }
+    handler = routes.get(text)
+    if handler:
+        await handler(update, context)
+    else:
+        await update.message.reply_text("Выбери действие в меню или отправь /help.", reply_markup=MENU)
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "/start — регистрация\n/balance — баланс\n/play — начать игру\n/history — история\n/rules — правила",
-        reply_markup=MENU,
+        "/start — регистрация\n/balance — баланс\n/roll — бросить кубик\n/history — история\n/top — рейтинг\n/admin — админ-панель",
+        reply_markup=MENU
     )
 
 def main():
     if not TOKEN:
-        raise SystemExit(
-            "Не задан BOT_TOKEN. Создай бота через @BotFather и запусти "
-            "с переменной окружения BOT_TOKEN."
-        )
+        raise SystemExit("Не задан BOT_TOKEN в переменных окружения.")
     init_db()
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("balance", balance))
-    app.add_handler(CommandHandler("play", play_prompt))
+    app.add_handler(CommandHandler("balance", balance_cmd))
+    app.add_handler(CommandHandler("roll", roll))
     app.add_handler(CommandHandler("history", history))
+    app.add_handler(CommandHandler("top", leaderboard))
     app.add_handler(CommandHandler("rules", rules))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("admin", admin_panel))
-    app.add_handler(CommandHandler("stats", admin_stats))
-    app.add_handler(CommandHandler("addstars", admin_addstars))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    log.info("Virtual Stars bot is running")
+    app.add_handler(CommandHandler("admin", admin))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("addstars", addstars))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    log.info("Virtual Stars points bot is running")
     app.run_polling()
 
 if __name__ == "__main__":
