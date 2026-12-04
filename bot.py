@@ -36,7 +36,13 @@ MENU = ReplyKeyboardMarkup(
 
 
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=15)
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(folder, exist_ok=True)
+
+    con = sqlite3.connect(
+        os.path.abspath(DB_PATH),
+        timeout=15
+    )
     con.row_factory = sqlite3.Row
     return con
 
